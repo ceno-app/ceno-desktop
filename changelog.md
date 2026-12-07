@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Updated Ceno Extension to 1.13.0
 - Updated uBlock Origin to 1.77.4
 - Update Ouinet client to 1.8.0
+- Update Ouinet's CA certificates to 2026-12-03
 
 ## [0.1.11] - 2026-11-17
 ### Changed
