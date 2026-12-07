@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Updated Base Browser to base-browser-153.9.0esr-16.0-1-build1
 - Updated Ceno Extension to 1.13.0
 - Updated uBlock Origin to 1.77.4
+- Update Ouinet client to 1.8.0
 
 ## [0.1.11] - 2026-11-17
 ### Changed
