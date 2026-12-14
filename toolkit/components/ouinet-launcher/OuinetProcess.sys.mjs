@@ -45,7 +45,7 @@ export class OuinetProcess {
 
   static #pidPref = "ceno.network.pid";
   static pidExists() {
-    return null != Services.prefs.getIntPref(OuinetProcess.#pidPref, null);
+    return 0 !== Services.prefs.getIntPref(OuinetProcess.#pidPref, 0);
   }
 
   #args = [];
@@ -54,7 +54,7 @@ export class OuinetProcess {
 
   #onExitWrapper = _exitCode => {
     this.#subprocess = null;
-    Services.prefs.setIntPref(OuinetProcess.#pidPref, null);
+    Services.prefs.setIntPref(OuinetProcess.#pidPref, 0);
     if (this.#onExit) {
       this.#onExit(_exitCode);
     }
@@ -110,7 +110,7 @@ export class OuinetProcess {
       return;
     }
 
-    if (lazy.OuinetLauncherUtil.isWindows) {
+    if (lazy.OuinetLauncherUtil.isWindows || lazy.OuinetLauncherUtil.isLinux) {
       const onExitLocalCopy = (exitCode) => {
         this.#onExitWrapper(exitCode);
       }
