@@ -151,7 +151,6 @@ EXTRA_JS_MODULES += [
     "AppMenuNotifications.sys.mjs",
     "AppServicesTracing.sys.mjs",
     "AsyncPrefs.sys.mjs",
-    "AsyncSocket.sys.mjs",
     "BinarySearch.sys.mjs",
     "BrowserTelemetryUtils.sys.mjs",
     "BrowserUtils.sys.mjs",

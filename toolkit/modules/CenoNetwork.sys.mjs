@@ -1,5 +1,4 @@
 import { clearTimeout, setTimeout } from "resource://gre/modules/Timer.sys.mjs";
-import { AsyncSocket } from "resource://gre/modules/AsyncSocket.sys.mjs";
 
 const lazy = {};
 
@@ -12,6 +11,18 @@ ChromeUtils.defineESModuleGetters(lazy, {
   AppConstants: "resource://gre/modules/AppConstants.sys.mjs",
   Subprocess: "resource://gre/modules/Subprocess.sys.mjs",
   NavigationBlocker: "resource://gre/modules/NavigationBlocker.sys.mjs",
+});
+
+import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
+XPCOMUtils.defineLazyServiceGetters(lazy, {
+  certDB: [
+    "@mozilla.org/security/x509certdb;1",
+    Ci.nsIX509CertDB,
+  ],
+  certOverrideService: [
+    "@mozilla.org/security/certoverride;1",
+    Ci.nsICertOverrideService,
+  ],
 });
 
 // keep OuinetPrefs in sync with connectionPane.inc.xhtml
@@ -50,9 +61,11 @@ ChromeUtils.defineLazyGetter(lazy, "logger", () =>
 );
 
 const Secrets = Object.freeze({
-  origin: "chrome://ceno",
-  proxy_realm: "Ouinet Proxy",
-  frontend_realm: "Ouinet Frontend",
+  proxy_guid_pref: "ceno.secrets.proxy_guid",
+  proxy_realm: "Ouinet injector",
+
+  frontend_guid_pref: "ceno.secrets.frontend_guid",
+  frontend_realm: "Ouinet client frontend",
 });
 
 export const InternetStatus = Object.freeze({
@@ -95,6 +108,15 @@ function randomString(length) {
   return result;
 }
 
+function getOrCreateGuid(prefName) {
+  let guid = Services.prefs.getStringPref(prefName, "");
+  if (!guid) {
+    guid = Services.uuid.generateUUID().toString();
+    Services.prefs.setStringPref(prefName, guid);
+  }
+  return guid;
+}
+
 class _CenoNetwork {
   #ouinetStage = OuinetStages.Init;
   #internetStatus = InternetStatus.Unknown;
@@ -104,16 +126,19 @@ class _CenoNetwork {
   #credentials = {
     proxy_user: 'ceno',
     proxy_password: null,
-    frontend_token: null,
+    frontend_user: 'ceno',
+    frontend_password: null,
+    basic_auth: null,
+    frontend_csrf: null,
+    ouinet_cert: null,
   }
   #endpoints = {
     proxy: null,
-    frontend_unix_socket: lazy.OuinetLauncherUtil.getOuinetFile("frontend_unix_socket", false),
     frontend_tcp: null,
 
     frontend_get_api_status: '/api/status',
     frontend_set_value: '/',
-    frontend_get_endpoints: '/api/endpoints',
+
     frontend_metrics_set_key: '/api/metrics/set_key_value',
   }
 
@@ -232,7 +257,7 @@ class _CenoNetwork {
       this.#ouinetProcess = new lazy.OuinetProcess((exitCode) => { this.#onOuinetExit(connectionId, exitCode); });
       this.#ouinetProcess.inherit();
 
-      if (await this.#getApiEndpoints()) {
+      if (await this.#connectToOuinet(connectionId)) {
         lazy.NavigationBlocker.unlockPause();
         if (connectionId !== this.#connectionId) {
           lazy.logger.debug("Abandoning cancelled connection attempt");
@@ -241,6 +266,7 @@ class _CenoNetwork {
         lazy.logger.info('Endpoints found, inheriting previous Ceno Network Connection');
         this.#setOuinetStage(OuinetStages.ConnectingToNetwork, true);
 
+        // noinspection ES6MissingAwait
         this.#pollApiStatus(connectionId);
       } else {
         lazy.logger.debug('Endpoints unavailable, cannot inherit previous Ceno Network Connection. Terminating previous process');
@@ -266,45 +292,145 @@ class _CenoNetwork {
     if (!Services.prefs.getBoolPref(OuinetPrefs.headless)) {
       this.cancel();
     }
+    this.#unloadOuinetCertificate();
   }
 
-  async #getFromOuinetFrontend(url) {
-    let socket = AsyncSocket.fromIpcFile(this.#endpoints.frontend_unix_socket);
-    await socket.write(
-      `GET ${url} HTTP/1.1\r\n` +
-      `X-Ouinet-Front-End-Token: ${this.#credentials.frontend_token}\r\n` +
-      '\r\n'
-    );
-    const response = await socket.read();
-
-    const header_and_body = response.split("\r\n\r\n", 2);
-    const header = header_and_body[0].split("\r\n");
-
-    const isOk = header[0].includes('200');
-    if (!isOk) {
-      throw new Error("Frontend request failed: ", header_and_body);
+  async #getFromOuinetFrontend(url, frontend_tcp_endpoint = null) {
+    if (frontend_tcp_endpoint === null) {
+      frontend_tcp_endpoint = this.#endpoints.frontend_tcp;
     }
-    return {
-      ok: isOk,
-      header: header,
-      body: header_and_body.length === 2 ? header_and_body[1] : null,
-      json: async function() {
-        return JSON.parse(header_and_body[1]);
-      }
-    };
+    return fetch(frontend_tcp_endpoint + url, {
+      method: "GET",
+      headers: { Authorization: this.#credentials.basic_auth },
+      credentials: "omit",
+      cache: "no-store",
+      redirect: "error",
+    });
   }
 
-  async #getApiEndpoints() {
+  async #ouinetPostRequest(body) {
+    body['csrf'] = this.#credentials.frontend_csrf;
+    return fetch(
+      this.#endpoints.frontend_tcp + this.#endpoints.frontend_set_value, {
+        method: "POST",
+        headers: {
+          Authorization: this.#credentials.basic_auth,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams(body).toString(),
+        credentials: "omit",
+        cache: "no-store",
+    });
+  }
+
+  async #connectToOuinet(connectionId, storeCredentials = false) {
+    const endpoints_file = lazy.OuinetLauncherUtil.getOuinetFile("endpoints.json", false);
+    if (!endpoints_file.exists()) {
+      lazy.logger.info("endpoints.json does not exist");
+      return false;
+    }
+    const cacert_file = lazy.OuinetLauncherUtil.getOuinetFile("cacert", false);
+    if (!cacert_file.exists()) {
+      lazy.logger.info("certificate file does not exist");
+      return false;
+    }
+
+    let proxy_endpoint = null;
+    let frontend_endpoint = null;
+    let frontend_endpoint_parsed = null;
+    let ouinet_cert = null;
+
     try {
-      const response = await this.#getFromOuinetFrontend(this.#endpoints.frontend_get_endpoints);
-      const json = await response.json();
-      this.#endpoints.proxy = json.proxy_endpoint;
-      this.#endpoints.frontend_tcp = 'http://' + json.frontend_tcp_endpoint;
-      return true;
+      const endpoints_json = await IOUtils.readJSON(endpoints_file.path);
+      if (!endpoints_json.proxy_endpoint || !endpoints_json.frontend_tcp_endpoint) {
+        lazy.logger.error("endpoints.json is malformed: ", endpoints_json);
+        return false;
+      }
+      proxy_endpoint = endpoints_json.proxy_endpoint;
+      frontend_endpoint = 'https://' + endpoints_json.frontend_tcp_endpoint;
+      frontend_endpoint_parsed = Services.io.newURI(frontend_endpoint);
+
+      const pem = await IOUtils.readUTF8(cacert_file.path);
+      const pem_match = pem.match(/-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/);
+      if (!pem_match) {
+        lazy.logger.error(`No PEM certificate found in ${cacert_file.path}`);
+        return false;
+      }
+      lazy.logger.debug("Installing Ouinet's certificate");
+      ouinet_cert = lazy.certDB.addCertFromBase64(pem_match[1].replace(/\s+/g, ""), "CT,,");
+      lazy.certOverrideService.rememberValidityOverride(frontend_endpoint_parsed.asciiHost, frontend_endpoint_parsed.port, {}, ouinet_cert, true);
+
+      lazy.logger.debug("Obtaining Ouinet's CSRF token");
+      const status_response = await this.#getFromOuinetFrontend(this.#endpoints.frontend_get_api_status, frontend_endpoint);
+      const api_status = await status_response.json();
+      if (!api_status.csrf) {
+        throw new Error("API response malformed: Missing CSRF token");
+      }
+      this.#credentials.frontend_csrf = api_status.csrf;
     } catch (e) {
-      lazy.logger.info('Failed to get ouinet endpoints', e);
+      lazy.logger.error(e);
+      if (ouinet_cert) {
+        lazy.certDB.deleteCertificate(ouinet_cert);
+      }
+      if (frontend_endpoint_parsed) {
+        lazy.certOverrideService.clearValidityOverride(frontend_endpoint_parsed.asciiHost, frontend_endpoint_parsed.port, {});
+      }
+      return false;
     }
-    return false;
+
+    this.#credentials.ouinet_cert = ouinet_cert;
+    this.#endpoints.proxy = proxy_endpoint;
+    this.#endpoints.frontend_tcp = frontend_endpoint;
+    lazy.logger.debug("Connection to Ouinet successful");
+    if (storeCredentials) {
+      try {
+        const frontendOrigin = frontend_endpoint_parsed.prePath;
+        const proxyOrigin = Services.io.newURI(
+          proxy_endpoint.includes("://") ? proxy_endpoint : `https://${proxy_endpoint}`
+        ).prePath;
+        await Promise.all([
+          this.#storeSecret(
+            this.#credentials.proxy_user,
+            this.#credentials.proxy_password,
+            Secrets.proxy_realm,
+            getOrCreateGuid(Secrets.proxy_guid_pref),
+            proxyOrigin,
+            connectionId
+          ),
+          this.#storeSecret(
+            this.#credentials.frontend_user,
+            this.#credentials.frontend_password,
+            Secrets.frontend_realm,
+            getOrCreateGuid(Secrets.frontend_guid_pref),
+            frontendOrigin,
+            connectionId
+          ),
+        ]);
+      } catch (e) {
+        lazy.logger.error("Failed to store Ouinet credentials: ", e);
+      }
+    }
+    return true;
+  }
+
+  #unloadOuinetCertificate() {
+    if (this.#credentials.ouinet_cert) {
+      try {
+        lazy.certDB.deleteCertificate(this.#credentials.ouinet_cert);
+      } catch (e) {
+        lazy.logger.error("Failed to unload Ouinet's TLS certificate: ", e);
+      }
+      this.#credentials.ouinet_cert = null;
+    }
+    if (this.#endpoints.frontend_tcp) {
+      try {
+        const url = Services.io.newURI(this.#endpoints.frontend_tcp);
+        lazy.certOverrideService.clearValidityOverride(url.asciiHost, url.port, {});
+      } catch (e) {
+        lazy.logger.error("Failed to clear frontend TLS override: ", e);
+      }
+      this.#endpoints.frontend_tcp = null;
+    }
   }
 
   // Any API update should immediatelly be followed by #pollApiStatus.
@@ -374,7 +500,7 @@ class _CenoNetwork {
         }
         this.#sendNotifications();
 
-        if (this.#metricsRecordId != json.current_metrics_record_id && json.metrics_enabled) {
+        if (this.#metricsRecordId !== json.current_metrics_record_id && json.metrics_enabled) {
           this.#metricsRecordId = json.current_metrics_record_id;
 
           try {
@@ -421,8 +547,9 @@ class _CenoNetwork {
   }
 
   async #sendMetrics(key, value) {
-    lazy.logger.debug(`Sending metrics '${key}'='${value}'`);
-    await this.#getFromOuinetFrontend(`${this.#endpoints.frontend_metrics_set_key}?record_id=${this.#metricsRecordId}&key=${key}&value=${value}`);
+    const body = { record_id: this.#metricsRecordId };
+    body[key] = value;
+    return this.#ouinetPostRequest(body);
   }
 
   async #restartIfRunning() {
@@ -436,8 +563,8 @@ class _CenoNetwork {
     }
 
     if (
-      this.#ouinetStage == OuinetStages.Connected ||
-      this.#ouinetStage == OuinetStages.Degraded
+      this.#ouinetStage === OuinetStages.Connected ||
+      this.#ouinetStage === OuinetStages.Degraded
     ) {
       this.#restart(connectionId);
     }
@@ -445,10 +572,10 @@ class _CenoNetwork {
 
   async #waitForProcessToSettle() {
     while (
-      this.#ouinetStage == OuinetStages.Restarting ||
-      this.#ouinetStage == OuinetStages.Exiting ||
-      this.#ouinetStage == OuinetStages.ConnectingToNetwork ||
-      this.#ouinetStage == OuinetStages.StartingProcess
+      this.#ouinetStage === OuinetStages.Restarting ||
+      this.#ouinetStage === OuinetStages.Exiting ||
+      this.#ouinetStage === OuinetStages.ConnectingToNetwork ||
+      this.#ouinetStage === OuinetStages.StartingProcess
     ) {
       await new Promise(resolve => setTimeout(resolve, 100));
     }
@@ -466,12 +593,14 @@ class _CenoNetwork {
 
     if (
       connectionId === this.#connectionId && (
-      this.#ouinetStage == OuinetStages.Connected ||
-      this.#ouinetStage == OuinetStages.Degraded
+      this.#ouinetStage === OuinetStages.Connected ||
+      this.#ouinetStage === OuinetStages.Degraded
     )) {
       try {
-        lazy.logger.debug(`setValueInAPI ${this.#endpoints.frontend_set_value}?${element_id}=${newValue}`);
-        const res = await this.#getFromOuinetFrontend(`${this.#endpoints.frontend_set_value}?${element_id}=${newValue}`);
+        lazy.logger.debug(`setValueInAPI ${element_id}=${newValue}`);
+        const body = {};
+        body[element_id] = newValue;
+        const res = await this.#ouinetPostRequest(body);
         lazy.logger.debug(res);
         this.#apiPollTimeoutResolver();
       } catch (e) {
@@ -498,7 +627,7 @@ class _CenoNetwork {
         this.#credentials.proxy_user,
         this.#credentials.proxy_password
       ).then(() => {
-        if (connectionId == this.#connectionId) {
+        if (connectionId === this.#connectionId) {
           lazy.NavigationBlocker.resume();
         }
       });
@@ -545,9 +674,9 @@ class _CenoNetwork {
   #executeWhenOuinetExits_ = [];
   #executeWhenOuinetExits(lambda) {
     if(
-      this.#ouinetStage == OuinetStages.Init ||
-      this.#ouinetStage == OuinetStages.Exited ||
-      this.#ouinetStage == OuinetStages.Error
+      this.#ouinetStage === OuinetStages.Init ||
+      this.#ouinetStage === OuinetStages.Exited ||
+      this.#ouinetStage === OuinetStages.Error
     ) {
       lambda();
     } else {
@@ -557,9 +686,9 @@ class _CenoNetwork {
   #executeAfterOuinetExits_ = [];
   #executeAfterOuinetExits(lambda) {
     if(
-      this.#ouinetStage == OuinetStages.Init ||
-      this.#ouinetStage == OuinetStages.Exited ||
-      this.#ouinetStage == OuinetStages.Error
+      this.#ouinetStage === OuinetStages.Init ||
+      this.#ouinetStage === OuinetStages.Exited ||
+      this.#ouinetStage === OuinetStages.Error
     ) {
       lambda();
     } else {
@@ -582,6 +711,8 @@ class _CenoNetwork {
       this.#executeAfterOuinetExits_ = [];
       return;
     }
+
+    this.#unloadOuinetCertificate();
 
     this.#ouinetProcess = null;
     this.#metricsRecordId = undefined;
@@ -648,9 +779,10 @@ class _CenoNetwork {
     const connectionId = Number(++this.#connectionId);
 
     this.#credentials.proxy_password = randomString(16);
-    this.#credentials.frontend_token = randomString(16);
-    this.#storeSecret(this.#credentials.proxy_user, this.#credentials.proxy_password, Secrets.proxy_realm);
-    this.#storeSecret(this.#credentials.proxy_user, this.#credentials.frontend_token, Secrets.frontend_realm);
+    this.#credentials.frontend_password = randomString(16);
+    this.#credentials.basic_auth = 'Basic ' + btoa(
+      this.#credentials.frontend_user + ':' +
+      this.#credentials.frontend_password);
 
     this.#ouinetProcess = new lazy.OuinetProcess((exitCode) => { this.#onOuinetExit(connectionId, exitCode); });
 
@@ -668,31 +800,17 @@ class _CenoNetwork {
 
     this.#setOuinetStage(OuinetStages.ConnectingToNetwork, true);
 
-    this.#installCaCert(connectionId);
-
     const delayBetweenAttempts = 1000;
     while (
       connectionId === this.#connectionId &&
       this.#ouinetStage === OuinetStages.ConnectingToNetwork
     ) {
-      if (await this.#getApiEndpoints()) {
+      if (await this.#connectToOuinet(connectionId, true)) {
+        // noinspection ES6MissingAwait
         this.#pollApiStatus(connectionId);
         break;
       }
       await new Promise(resolve => setTimeout(resolve, delayBetweenAttempts));
-    }
-  }
-
-  async #installCaCert(connectionId) {
-    const cacert = lazy.OuinetLauncherUtil.getOuinetFile("cacert", false);
-    const delayBetweenAttempts = 1000;
-    while (connectionId === this.#connectionId) {
-      if (cacert.exists()) {
-        lazy.OuinetLauncherUtil.setRootCertificate();
-        break;
-      } else {
-        await new Promise(resolve => setTimeout(() => resolve(), delayBetweenAttempts));
-      }
     }
   }
 
@@ -747,10 +865,10 @@ class _CenoNetwork {
 
     await this.#waitForProcessToSettle();
     if (
-      this.#ouinetStage == OuinetStages.Connected ||
-      this.#ouinetStage == OuinetStages.Degraded
+      this.#ouinetStage === OuinetStages.Connected ||
+      this.#ouinetStage === OuinetStages.Degraded
     ) {
-      await this.#getFromOuinetFrontend(`${this.#endpoints.frontend_set_value}?purge_cache=do`);
+      await this.#ouinetPostRequest({purge_cache: 'do'});
       this.#apiPollTimeoutResolver();
     }
   }
@@ -759,11 +877,11 @@ class _CenoNetwork {
     await this.#waitForProcessToSettle();
 
     if (
-      this.#ouinetStage == OuinetStages.Connected ||
-      this.#ouinetStage == OuinetStages.Degraded
+      this.#ouinetStage === OuinetStages.Connected ||
+      this.#ouinetStage === OuinetStages.Degraded
     ) {
       this.#extensionOnDisconnect();
-      await this.#getFromOuinetFrontend(`${this.#endpoints.frontend_set_value}?purge_cache=do`);
+      await this.#ouinetPostRequest({purge_cache: 'do'});
       this.#extensionOnConnect();
     } else {
       try {
@@ -913,53 +1031,59 @@ class _CenoNetwork {
         if (exitCode !== 0) {
           throw new Error(`exit code ${exitCode}`);
         }
-        lazy.logger.debug('Firewall rules addedd successfully');
+        lazy.logger.debug('Firewall rules added successfully');
       }).catch (error => {
         lazy.logger.error("Failed to add firewall rules:", error);
       })
   }
 
   async #loadOuinetCredentials() {
-    const logins = await Services.logins.searchLoginsAsync({ origin: Secrets.origin });
-    for (const login of logins) {
-      if (login.httpRealm === Secrets.proxy_realm) {
-        this.#credentials.proxy_password = login.password;
-        if (this.#credentials.frontend_token !== null) {
-          return;
-        }
-      } else if (login.httpRealm === Secrets.frontend_realm) {
-        this.#credentials.frontend_token = login.password;
-        if (this.#credentials.proxy_password !== null) {
-          return;
-        }
-      }
+    const proxyGuid = getOrCreateGuid(Secrets.proxy_guid_pref);
+    const frontendGuid = getOrCreateGuid(Secrets.frontend_guid_pref);
+    const [proxyLogins, frontendLogins] = await Promise.all([
+      Services.logins.searchLoginsAsync({guid: proxyGuid}),
+      Services.logins.searchLoginsAsync({guid: frontendGuid}),
+    ]);
+    const proxyLogin = proxyLogins[0];
+    const frontendLogin = frontendLogins[0];
+    this.#credentials.proxy_password = proxyLogin?.password ?? null;
+    this.#credentials.frontend_password = frontendLogin?.password ?? null;
+    this.#credentials.basic_auth = null;
+    if (!frontendLogin) {
+      return;
     }
+    this.#credentials.basic_auth = "Basic " + btoa(
+      this.#credentials.frontend_user + ":" + this.#credentials.frontend_password
+    );
   }
 
-  #storeSecret(username, password, realm) {
-    const origin = Secrets.origin;
-    const connectionId = this.#connectionId;
+  async #storeSecret(username, password, realm, guid, origin, connectionId) {
+    const logins = await Services.logins.searchLoginsAsync({guid});
+    if (connectionId !== this.#connectionId) {
+      return null;
+    }
 
-    const login = new Components.Constructor(
+    const existing = logins[0];
+    if (existing) {
+      if (existing.httpRealm !== realm || existing.username !== username) {
+        throw new Error(`Unexpected login stored under GUID ${guid}`);
+      }
+      const updatedLogin = existing.clone();
+      updatedLogin.origin = origin;
+      updatedLogin.password = password;
+      await Services.logins.modifyLoginAsync(existing, updatedLogin);
+      return;
+    }
+
+    const newLogin = new Components.Constructor(
       "@mozilla.org/login-manager/loginInfo;1",
       Ci.nsILoginInfo,
       "init"
     )(origin, null, realm, username, password, "", "");
-
-    return Services.logins.searchLoginsAsync({ origin: origin, httpRealm: realm }).then(logins => {
-      if (connectionId !== this.#connectionId) {
-        return;
-      }
-
-      // Filter by realm since multiple entries can share the same origin
-      const existing = logins.find(l => l.httpRealm === realm);
-      if (existing) {
-        Services.logins.modifyLogin(existing, login);
-      } else {
-        return Services.logins.addLoginAsync(login);
-      }
-    });
+    newLogin.QueryInterface(Ci.nsILoginMetaInfo);
+    newLogin.guid = guid;
+    await Services.logins.addLoginAsync(newLogin);
   }
-};
+}
 
 export const CenoNetwork = new _CenoNetwork();

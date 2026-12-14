@@ -5,6 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.2.0]
+### Added
+- Encrypted TLS Connection between browser and Ouinet for both frontend and proxy. Frontend has CSRF protection now which allows using it as a normal HTML page. Proxy and Frontend addresses use dynamic port and dynamic password, this information is available in browser's passwords page (Hamburger menu -> Passwords).
+
 ### Changed
 - Updated Base Browser to base-browser-153.9.0esr-16.0-1-build1
 - Updated Ceno Extension to 1.13.0

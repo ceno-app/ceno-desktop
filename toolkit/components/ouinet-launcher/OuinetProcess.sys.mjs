@@ -152,12 +152,13 @@ export class OuinetProcess {
     this.#args.push("--cache-http-public-key", OuinetProcess.#cacheHttpPublicKey);
     this.#args.push("--injector-credentials", OuinetProcess.#injectorCredentials);
     this.#args.push("--injector-tls-cert-file", OuinetProcess.#injectorTlsCertFile.path);
-    this.#args.push("--tls-ca-cert-store-path", OuinetProcess.#tlsCaCertStorePath.path);
+    this.#args.push("--origin-ca-cert-store-path", OuinetProcess.#tlsCaCertStorePath.path);
     this.#args.push("--listen-on-tcp", '127.0.0.1:0');
+    this.#args.push("--https-proxy");
     this.#args.push("--client-credentials", `${credentials.proxy_user}:${credentials.proxy_password}`)
-    this.#args.push("--front-end-unix-socket-ep", lazy.OuinetLauncherUtil.getOuinetFile("frontend_unix_socket", false).path);
     this.#args.push("--front-end-ep", '127.0.0.1:0');
-    this.#args.push("--front-end-access-token", credentials.frontend_token)
+    this.#args.push("--https-frontend");
+    this.#args.push("--frontend-credentials", `${credentials.frontend_user}:${credentials.frontend_password}`);
 
     this.#args.push("--drop-saved-opts");
 
@@ -165,7 +166,7 @@ export class OuinetProcess {
       this.#args.push("--metrics-enable-on-start");
     }
     this.#args.push("--metrics-server-url", OuinetProcess.#metricsServerUrl);
-    this.#args.push("--metrics-server-cacert-file", OuinetProcess.#metricsServerCaCertFile.path);
+    this.#args.push("--metrics-server-cacert", "@" + OuinetProcess.#metricsServerCaCertFile.path);
     this.#args.push("--metrics-encryption-key", OuinetProcess.#metricsEncryptionKey);
     this.#args.push("--metrics-server-token", OuinetProcess.#metricsServerToken);
 

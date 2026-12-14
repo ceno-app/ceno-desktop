@@ -118,9 +118,9 @@ class OuinetFile {
         this.file = OuinetFile.ouinetDataDir;
         this.file.append("last_used_udp_port");
         break;
-      case "frontend_unix_socket":
+      case "endpoints.json":
         this.file = OuinetFile.ouinetDataDir;
-        this.file.append("frontend.socket");
+        this.file.append("endpoints.json");
         break;
       case "exit_cookie":
         this.file = OuinetFile.ouinetDataDir;
@@ -260,119 +260,6 @@ export const OuinetLauncherUtil = Object.freeze({
   isPathRelative(path) {
     const re = this.isWindows ? /^([A-Za-z]:|\\)\\/ : /^\//;
     return !re.test(path);
-  },
-
-  // TODO: Remove? Can we control the proxy config with Ceno extension
-  // setProxyConfiguration() {
-  //   Services.prefs.setCharPref("network.proxy.http", "127.0.0.1");
-  //   Services.prefs.setIntPref("network.proxy.http_port", 8077);
-  //   Services.prefs.setCharPref("network.proxy.ssl", "127.0.0.1");
-  //   Services.prefs.setIntPref("network.proxy.ssl_port", 8077);
-  //   Services.prefs.setIntPref("network.proxy.type", 1);
-  //   // Force prefs to be synced to disk
-  //   Services.prefs.savePrefFile(null);
-  // },
-
-  setRootCertificate() {
-    (async () => {
-      let dirs = [];
-      let platform = AppConstants.platform;
-      if (platform == "win") {
-        dirs = [
-          // Ugly, but there is no official way to get %USERNAME\AppData\Roaming\Mozilla.
-          Services.dirsvc.get("XREUSysExt", Ci.nsIFile).parent,
-          // Even more ugly, but there is no official way to get %USERNAME\AppData\Local\Mozilla.
-          Services.dirsvc.get("DefProfLRt", Ci.nsIFile).parent.parent,
-        ];
-      } else if (platform == "macosx" || platform == "linux") {
-        dirs = [
-          // These two keys are named wrong. They return the Mozilla directory.
-          Services.dirsvc.get("XREUserNativeManifests", Ci.nsIFile),
-          Services.dirsvc.get("XRESysNativeManifests", Ci.nsIFile),
-        ];
-      }
-      dirs.unshift(Services.dirsvc.get("XREAppDist", Ci.nsIFile));
-
-        let certfilename = OuinetLauncherUtil.getOuinetFile("cacert", false).path
-        let certfile
-        try {
-          certfile = Cc["@mozilla.org/file/local;1"].createInstance(
-            Ci.nsIFile
-          );
-          certfile.initWithPath(certfilename);
-        } catch (e) {
-          for (let dir of dirs) {
-            certfile = dir.clone();
-            certfile.append(
-              platform == "linux" ? "certificates" : "Certificates"
-            );
-            certfile.append(certfilename);
-            if (certfile.exists()) {
-              break;
-            }
-          }
-        }
-        let file;
-        try {
-          file = await File.createFromNsIFile(certfile);
-        } catch (e) {
-          lazy.log.error(`Unable to find certificate - ${certfilename}`);
-          return;
-        }
-        let reader = new FileReader();
-        reader.onloadend = function () {
-          if (reader.readyState != reader.DONE) {
-            lazy.log.error(`Unable to read certificate - ${certfile.path}`);
-            return;
-          }
-          let certFile = reader.result;
-          let certFileArray = [];
-          for (let i = 0; i < certFile.length; i++) {
-            certFileArray.push(certFile.charCodeAt(i));
-          }
-          let cert;
-          try {
-            cert = lazy.gCertDB.constructX509(certFileArray);
-          } catch (e) {
-            lazy.log.debug(
-              `constructX509 failed with error '${e}' - trying constructX509FromBase64.`
-            );
-            try {
-              // It might be PEM instead of DER.
-              cert = lazy.gCertDB.constructX509FromBase64(
-                pemToBase64(certFile)
-              );
-            } catch (ex) {
-              lazy.log.error(
-                `Unable to add certificate - ${certfile.path}`,
-                ex
-              );
-            }
-          }
-          if (cert) {
-            if (
-              lazy.gCertDB.isCertTrusted(
-                cert,
-                Ci.nsIX509Cert.CA_CERT,
-                Ci.nsIX509CertDB.TRUSTED_SSL
-              )
-            ) {
-              // Certificate is already installed.
-              return;
-            }
-            try {
-              lazy.gCertDB.addCert(certFile, "CT,CT,");
-            } catch (e) {
-              // It might be PEM instead of DER.
-              lazy.gCertDB.addCertFromBase64(
-                pemToBase64(certFile),
-                "CT,CT,"
-              );
-            }
-          }
-        };
-        reader.readAsBinaryString(file);
-    })();
   },
 
   // Returns an nsIFile.
