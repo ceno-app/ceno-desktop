@@ -215,7 +215,7 @@ class _CenoNetwork {
     switch (newStageName) {
       case OuinetStages.Exited:
       case OuinetStages.Error:
-        lazy.NavigationBlocker.resume();
+        this.#allowDirectNavigation();
         break;
       case OuinetStages.Connected:
       case OuinetStages.Degraded:
@@ -226,6 +226,41 @@ class _CenoNetwork {
         break;
     }
   }
+
+  #allowNavigation() {
+    lazy.NavigationBlocker.unlockPause();
+    lazy.NavigationBlocker.resume();
+  }
+  #directNavigationPending = false;
+  #allowDirectNavigation() {
+    this.#directNavigationPending = true;
+    this.#finishDirectNavigationWhenReady()
+ }
+ async #finishDirectNavigationWhenReady() {
+    if (!this.#directNavigationPending) {
+      return;
+    }
+    if (this.#extensionCallbacks.onDisconnect === null) {
+      return;
+    }
+    try {
+      const disconnectOperation = this.#extensionOnDisconnect();
+      if (disconnectOperation !== null) {
+        await disconnectOperation;
+      }
+    } catch (e) {
+      this.#directNavigationPending = false;
+      return;
+    }
+    if (this.#directNavigationPending && (
+      this.#ouinetStage === OuinetStages.Init ||
+      this.#ouinetStage === OuinetStages.Exited ||
+      this.#ouinetStage === OuinetStages.Error
+    )) {
+      this.#directNavigationPending = false;
+      this.#allowNavigation();
+    }
+ }
 
   // init() is called by OuinetStartupService
   async init() {
@@ -257,8 +292,8 @@ class _CenoNetwork {
       this.#ouinetProcess = new lazy.OuinetProcess((exitCode) => { this.#onOuinetExit(connectionId, exitCode); });
       this.#ouinetProcess.inherit();
 
+      const quickstart = Services.prefs.getBoolPref(OuinetPrefs.quickstart);
       if (await this.#connectToOuinet(connectionId)) {
-        lazy.NavigationBlocker.unlockPause();
         if (connectionId !== this.#connectionId) {
           lazy.logger.debug("Abandoning cancelled connection attempt");
           return;
@@ -270,20 +305,35 @@ class _CenoNetwork {
         this.#pollApiStatus(connectionId);
       } else {
         lazy.logger.debug('Endpoints unavailable, cannot inherit previous Ceno Network Connection. Terminating previous process');
-        if (this.#ouinetProcess != null) {
-          this.#ouinetProcess.stop();
-        }
-        if (Services.prefs.getBoolPref(OuinetPrefs.quickstart)) {
-          this.#executeAfterOuinetExits(() => {
-            lazy.logger.debug('Quickstart enabled');
-            lazy.NavigationBlocker.unlockPause();
+        const afterExit = () => {
+          if (quickstart) {
+            lazy.logger.debug("Quickstart enabled");
             this.connect();
-          });
+          } else {
+            lazy.logger.debug(
+              "Cannot inherit Ouinet process and quickstart is disabled; " +
+              "allowing direct navigation"
+            );
+            this.#allowDirectNavigation();
+          }
+        };
+        if (this.#ouinetProcess !== null) {
+          this.#setOuinetStage(OuinetStages.Exiting, true);
+          this.#executeAfterOuinetExits(afterExit);
+          this.#ouinetProcess.stop();
+        } else {
+          afterExit();
         }
       }
     } else if (Services.prefs.getBoolPref(OuinetPrefs.quickstart)) {
       lazy.logger.debug('Quickstart enabled');
       this.connect();
+    } else {
+      lazy.logger.debug(
+        "No Ouinet process to inherit and quickstart is disabled; " +
+        "allowing direct navigation"
+      );
+      this.#allowDirectNavigation();
     }
   }
 
@@ -517,9 +567,6 @@ class _CenoNetwork {
         }
       } catch (e) {
         lazy.logger.error('Failed to get ouinet API status', e);
-        if (this.#ouinetStage === OuinetStages.ConnectingToNetwork) {
-          break;
-        }
         if (
           this.#ouinetStage === OuinetStages.Connected ||
           this.#ouinetStage === OuinetStages.Degraded
@@ -615,6 +662,7 @@ class _CenoNetwork {
     onConnectCalled: false,
     onDisconnect: null,
     onDisconnectCalled: false,
+    onDisconnectPromise: null,
   }
   #extensionOnConnect() {
     if (
@@ -622,18 +670,40 @@ class _CenoNetwork {
       !this.#extensionCallbacks.onConnectCalled
     ) {
       const connectionId = this.#connectionId;
-      this.#extensionCallbacks.onConnect(
-        this.#endpoints.proxy,
-        this.#credentials.proxy_user,
-        this.#credentials.proxy_password
-      ).then(() => {
-        if (connectionId === this.#connectionId) {
-          lazy.NavigationBlocker.resume();
-        }
-      });
+      const onConnect = this.#extensionCallbacks.onConnect;
+
+      const proxy = this.#endpoints.proxy;
+      const proxyUser = this.#credentials.proxy_user;
+      const proxyPassword = this.#credentials.proxy_password;
+
       this.#extensionCallbacks.onConnectCalled = true;
+
+      Promise.resolve()
+        .then(() => onConnect(proxy, proxyUser, proxyPassword))
+        .then(() => {
+          if (connectionId === this.#connectionId && (
+            this.#ouinetStage === OuinetStages.Connected ||
+            this.#ouinetStage === OuinetStages.Degraded
+          )) {
+            this.#allowNavigation();
+          }
+        })
+        .catch(e => {
+          lazy.logger.error("Failed to configure Ouinet proxy; disconnecting", e);
+          if (connectionId !== this.#connectionId || (
+            this.#ouinetStage !== OuinetStages.Connected &&
+            this.#ouinetStage !== OuinetStages.Degraded
+          )) {
+            return;
+          }
+          this.#executeAfterOuinetExits(() => {
+            this.#allowDirectNavigation();
+          });
+          this.cancel();
+        });
     }
     this.#extensionCallbacks.onDisconnectCalled = false;
+    this.#extensionCallbacks.onDisconnectPromise = null;
   }
   async RegisterExtensionOnConnectCallback(onConnectCallback) {
     this.#extensionCallbacks.onConnect = onConnectCallback;
@@ -649,14 +719,25 @@ class _CenoNetwork {
   }
 
   #extensionOnDisconnect() {
-    if (
-      this.#extensionCallbacks.onDisconnect !== null &&
-      !this.#extensionCallbacks.onDisconnectCalled
-    ) {
-      this.#extensionCallbacks.onDisconnect();
-      this.#extensionCallbacks.onDisconnectCalled = true;
-    }
     this.#extensionCallbacks.onConnectCalled = false;
+    if (this.#extensionCallbacks.onDisconnectPromise !== null) {
+      return this.#extensionCallbacks.onDisconnectPromise;
+    }
+
+    const onDisconnect = this.#extensionCallbacks.onDisconnect;
+    if (onDisconnect === null) {
+      return null;
+    }
+
+    this.#extensionCallbacks.onDisconnectCalled = true;
+
+    const promise = Promise.resolve().then(() => onDisconnect());
+    this.#extensionCallbacks.onDisconnectPromise = promise;
+
+    promise.catch(e => {
+      lazy.logger.error("Failed disable Ouinet proxy", e);
+    })
+    return promise;
   }
   async RegisterExtensionOnDisconnectCallback(onDisconnectCallback) {
     this.#extensionCallbacks.onDisconnect = onDisconnectCallback;
@@ -666,6 +747,7 @@ class _CenoNetwork {
     ) {
       this.#extensionOnDisconnect();
     }
+    this.#finishDirectNavigationWhenReady();
   }
   async UnregisterExtensionOnDisconnectCallback() {
     this.#extensionCallbacks.onDisconnect = null;
@@ -771,6 +853,7 @@ class _CenoNetwork {
       return;
     }
 
+    this.#directNavigationPending = false;
     this.#initOuinetState();
     this.#setOuinetStage(OuinetStages.StartingProcess, true);
     // Current connection can be stopped and restarted during await in the middle of this async function,

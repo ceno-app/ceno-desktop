@@ -1,3 +1,6 @@
+// Navigation is supposed to be blocked while there's an attempt to make a connection to Ouinet,
+// be it through inheritance, auto connect or regular connect.
+
 const lazy = {};
 ChromeUtils.defineLazyGetter(lazy, "logger", () =>
   console.createInstance({
@@ -70,10 +73,6 @@ class _NavigationBlocker {
           return;
         }
 
-        if (tab._cenoPaused) {
-          return;
-        }
-
         let url = null;
         try {
           url = aRequest.QueryInterface(Ci.nsIChannel).originalURI.spec;
@@ -107,7 +106,7 @@ class _NavigationBlocker {
   }
 
   #attachToWindow(win) {
-    if (!win.gBrowser) {
+    if (!this.#isPaused || !win.gBrowser) {
       return;
     }
 
@@ -164,6 +163,10 @@ class _NavigationBlocker {
     }
 
     const handler = (_event) => {
+      if (!this.#isPaused) {
+        return;
+      }
+
       if (aWindow.document.documentElement.getAttribute("windowtype") === "navigator:browser") {
         this.#attachToWindow(aWindow);
       }
