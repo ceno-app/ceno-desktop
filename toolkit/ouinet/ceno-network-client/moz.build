@@ -55,7 +55,7 @@ OS_LIBS += [
     "iphlpapi",
 ]
 
-LDFLAGS += [ TOPOBJDIR + '/dist/bin/Ouinet/libclient_lib.dll.a' ]
+LDFLAGS += [ TOPOBJDIR + '/dist/bin/Ouinet/libouinet_client.dll.a' ]
 CXXFLAGS += [ '-I' + TOPOBJDIR + '/dist/bin/Ouinet/' ]
 
 DIRS += [

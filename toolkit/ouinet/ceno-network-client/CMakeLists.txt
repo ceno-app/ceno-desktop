@@ -62,7 +62,7 @@ set_target_properties(MinGWLibClient PROPERTIES
     IMPORTED_IMPLIB "${OUINET_DIR}/libclient_lib.dll.a"
 )
 if(MSVC)
-    set_target_properties(MinGWLibClient PROPERTIES IMPORTED_IMPLIB "${OUINET_DIR}/libclient_lib.lib")
+    set_target_properties(MinGWLibClient PROPERTIES IMPORTED_IMPLIB "${OUINET_DIR}/libouinet_client.lib")
     if(NOT EXISTS "${OUINET_DIR}/libclient_lib.lib")
         # Ouinet is shipped as .dll and .a library files.
         # .lib is needed here. It can be generated from .dll using
